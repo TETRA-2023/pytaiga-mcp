@@ -12,7 +12,7 @@ logger = logging.getLogger(__name__)
     "get_issue",
     description=(
         "Read a single issue by its ref number. Returns resolved human fields "
-        "(status name, is_closed, assignee, priority, severity, type, tags) plus the "
+        "(status name, is_closed, assignee, priority, severity, type, tags, due_date) plus the "
         "full description — no mutation. project accepts slug or ID."
     ),
 )
@@ -35,6 +35,7 @@ def get_issue(
         result = resolve._issue_summary(issue, client, proj["id"], actual_session_id)
         result["description"] = issue.get("description")
         result["version"] = issue.get("version")
+        result["due_date"] = issue.get("due_date")
         return result
 
     return core._execute_taiga_operation("get_issue", do_get, f"#{ref} in {project}")
@@ -45,6 +46,7 @@ def get_issue(
     description=(
         "Create a new issue. type, priority, and severity default to the project's first configured value "
         "when not provided. All name fields are resolved (project slug, assignee email/full name). "
+        "due_date is YYYY-MM-DD. "
         "project accepts slug or ID."
     ),
 )
@@ -57,8 +59,10 @@ def create_issue(
     severity: Optional[str] = None,
     assignee: Optional[str] = None,
     tags: Optional[List[str]] = None,
+    due_date: Optional[str] = None,
     session_id: Optional[str] = None,
 ) -> Dict[str, Any]:
+    due_fields = resolve._due_date_payload(due_date or None)
     actual_session_id = core._get_session_id(session_id)
     client = core._get_authenticated_client(actual_session_id)
 
@@ -67,7 +71,7 @@ def create_issue(
         project_id = proj["id"]
         defaults = resolve._resolve_issue_defaults(client, project_id, actual_session_id)
 
-        payload: Dict[str, Any] = {"project": project_id, "subject": subject}
+        payload: Dict[str, Any] = {"project": project_id, "subject": subject, **due_fields}
         # Apply project defaults only when the project actually has them configured.
         # Sending None would produce a 400 from Taiga.
         for field in ("priority", "severity", "type"):
@@ -138,6 +142,7 @@ def create_issue(
         "Update an issue by ref number. All fields optional. "
         "status, priority, severity, type, and assignee are resolved by name. "
         + resolve._BLOCKED_HELP
+        + resolve._DUE_DATE_HELP
         + resolve._DESCRIPTION_EDITS_HELP
         + "project accepts slug or ID."
     ),
@@ -158,6 +163,7 @@ def update_issue(
     issue_type: Optional[str] = None,
     blocked: Optional[bool] = None,
     blocked_note: Optional[str] = None,
+    due_date: Optional[str] = None,
     tags: Optional[List[str]] = None,
     session_id: Optional[str] = None,
 ) -> Dict[str, Any]:
@@ -165,6 +171,7 @@ def update_issue(
         description, description_edits, description_append, description_prepend
     )
     blocked_fields = resolve._blocked_payload(blocked, blocked_note)
+    due_fields = resolve._due_date_payload(due_date)
     actual_session_id = core._get_session_id(session_id)
     client = core._get_authenticated_client(actual_session_id)
 
@@ -209,6 +216,7 @@ def update_issue(
                 client, project_id, "type", issue_type, actual_session_id
             )
         payload.update(blocked_fields)
+        payload.update(due_fields)
         if tags is not None:
             payload["tags"] = tags
 
@@ -237,6 +245,8 @@ def update_issue(
             "is_closed": result.get("is_closed", False),
         }
         resolve._blocked_result(summary, result)
+        if due_fields:  # stated even when cleared
+            summary["due_date"] = result.get("due_date")
         if description_change is not None:
             summary["description_change"] = {**description_change, "version": result.get("version")}
         return summary
