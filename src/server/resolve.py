@@ -407,6 +407,40 @@ def _blocked_payload(blocked: Optional[bool], blocked_note: Optional[str]) -> Di
     return payload
 
 
+_DUE_DATE_HELP = "due_date is YYYY-MM-DD; due_date='' clears it. "
+
+
+def _due_date_payload(due_date: Optional[str]) -> Dict[str, Any]:
+    """The due_date field of a write: {} when not given, null when '' (clear).
+
+    Stories, tasks and issues only: Taiga epics have no due date.
+    """
+    if due_date is None:
+        return {}
+    if due_date == "":
+        return {"due_date": None}
+    return {"due_date": _check_day(due_date, "due_date", " (or '' for none)")}
+
+
+def _check_day(value: str, name: str, also: str = "") -> str:
+    """value if it is a real date written YYYY-MM-DD, else a ValueError."""
+    try:
+        # The regex: fromisoformat alone also takes '20270121' and '2027-W03-4'.
+        if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+            raise ValueError
+        date.fromisoformat(value)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"{name} must be a date as YYYY-MM-DD, e.g. '2027-01-21'{also}; got {value!r}."
+        ) from None
+    return value
+
+
+def _due_date_field(item: Dict[str, Any]) -> Dict[str, Any]:
+    """due_date for a summary row, only when set (a null on every row is noise)."""
+    return {"due_date": item["due_date"]} if item.get("due_date") else {}
+
+
 def _blocked_result(summary: Dict[str, Any], result: Dict[str, Any]) -> Dict[str, Any]:
     """An update result always states is_blocked and blocked_note ('' when none)."""
     summary["is_blocked"] = bool(result.get("is_blocked"))
@@ -661,6 +695,7 @@ def _story_summary(us: Dict[str, Any], domains: Optional[Dict[Any, bool]] = None
         "sprint": us.get("milestone_name") or us.get("milestone_slug"),
         "tags": us.get("tags", []),
         "epics": _epic_links(us, domains),
+        **_due_date_field(us),
         **_activity_fields(us),
     }
 
@@ -820,6 +855,7 @@ def _task_summary(task: Dict[str, Any]) -> Dict[str, Any]:
         "is_blocked": task.get("is_blocked", False),
         "is_closed": _is_closed(task),
         "story_ref": (task.get("user_story_extra_info") or {}).get("ref"),
+        **_due_date_field(task),
         **_activity_fields(task),
     }
 
@@ -869,6 +905,7 @@ def _issue_summary(
         "is_blocked": issue.get("is_blocked", False),
         "is_closed": _is_closed(issue),
         "tags": issue.get("tags", []),
+        **_due_date_field(issue),
     }
 
 

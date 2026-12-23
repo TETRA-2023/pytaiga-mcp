@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
     structured_output=False,
     description=(
         "Read a single user story by its ref number. Returns resolved human fields "
-        "(status name, is_closed, assignee, sprint, tags, epics) plus the full description "
+        "(status name, is_closed, assignee, sprint, tags, epics, due_date) plus the full description "
         "and the story's tasks — no mutation. tasks [{ref, subject, status, is_closed, "
         "assignee}] lists EVERY task of the story, closed ones included, in the story's "
         "task order, with task_count and tasks_by_status; read it before adding tasks so "
@@ -50,6 +50,7 @@ def get_story(
         result = resolve._story_summary(story)
         result["description"] = story.get("description")
         result["version"] = story.get("version")
+        result["due_date"] = story.get("due_date")
 
         # ONE task list read; no status filter, so closed tasks are listed too.
         # Taiga orders a story's tasks by us_order (ties: ref), as its story page does.
@@ -131,7 +132,8 @@ def browse_backlog(
     description=(
         "Create a user story in the backlog with optional epic link, sprint assignment, and assignee. "
         "project accepts slug or ID. assignee accepts an email or full name. "
-        "sprint accepts name or ID (omit to place in backlog). epic accepts ref number."
+        "sprint accepts name or ID (omit to place in backlog). epic accepts ref number. "
+        "due_date is YYYY-MM-DD."
     ),
 )
 def create_story(
@@ -142,8 +144,10 @@ def create_story(
     sprint: Optional[Union[str, int]] = None,
     epic: Optional[int] = None,
     tags: Optional[List[str]] = None,
+    due_date: Optional[str] = None,
     session_id: Optional[str] = None,
 ) -> Dict[str, Any]:
+    due_fields = resolve._due_date_payload(due_date or None)
     actual_session_id = core._get_session_id(session_id)
     client = core._get_authenticated_client(actual_session_id)
 
@@ -160,7 +164,7 @@ def create_story(
             if not epic_data:
                 raise ValueError(f"Epic #{epic} not found in project '{proj['slug']}'.")
 
-        payload: Dict[str, Any] = {"project": project_id, "subject": subject}
+        payload: Dict[str, Any] = {"project": project_id, "subject": subject, **due_fields}
         if description:
             payload["description"] = description
         if tags:
@@ -204,6 +208,7 @@ def create_story(
         "links it to epic #N; epic=0 unlinks it from all epics. To add one epic and keep the "
         "others, use link_to_epic. The result's epics_before lists the links that were replaced. "
         + resolve._BLOCKED_HELP
+        + resolve._DUE_DATE_HELP
         + resolve._RECEIPT_HELP
         + resolve._DESCRIPTION_EDITS_HELP
         + "project accepts slug or ID."
@@ -225,6 +230,7 @@ def update_story(
     tags: Optional[List[str]] = None,
     blocked: Optional[bool] = None,
     blocked_note: Optional[str] = None,
+    due_date: Optional[str] = None,
     receipt_override: Optional[str] = None,
     session_id: Optional[str] = None,
 ) -> Dict[str, Any]:
@@ -232,6 +238,7 @@ def update_story(
         description, description_edits, description_append, description_prepend
     )
     blocked_fields = resolve._blocked_payload(blocked, blocked_note)
+    due_fields = resolve._due_date_payload(due_date)
     actual_session_id = core._get_session_id(session_id)
     client = core._get_authenticated_client(actual_session_id)
 
@@ -279,6 +286,7 @@ def update_story(
         if tags is not None:
             payload["tags"] = tags
         payload.update(blocked_fields)
+        payload.update(due_fields)
         if override_comment:
             payload["comment"] = override_comment
 
@@ -341,6 +349,8 @@ def update_story(
             summary["epics"] = (
                 [{"ref": new_epic["ref"], "subject": new_epic.get("subject")}] if new_epic else []
             )
+        if due_fields:  # stated even when cleared
+            summary["due_date"] = result.get("due_date")
         if description_change is not None:
             summary["description_change"] = {**description_change, "version": result.get("version")}
         if override_comment:

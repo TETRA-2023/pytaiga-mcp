@@ -29,7 +29,7 @@ An [MCP](https://modelcontextprotocol.io/) server that lets AI assistants work i
 | **Issues** | `get_issue`, `create_issue`, `update_issue` |
 | **Sprints** | `get_sprint_board`, `plan_sprint`, `move_to_sprint`, `close_sprint` |
 | **Epics** | `get_epic_overview` (stories=False, or sections=[...] for chosen description sections; over 50k characters it is refused, never cut), `create_epic`, `update_epic`, `link_to_epic` |
-| **Any item** | `list_items` (every story — sprint-assigned included —, task, issue, epic or sprint, with filters: a status list, blocked, modified_before, and for issues type, priority and severity; over 50k characters it is refused with a breakdown, never cut; `history=True` adds status_since and blocked_since to story, task and issue rows, up to 100 rows), `assign_item`, `delete_item` |
+| **Any item** | `list_items` (every story — sprint-assigned included —, task, issue, epic or sprint, with filters: a status list, blocked, modified_before, closed, due_before, and for issues type, priority and severity; over 50k characters it is refused with a breakdown, never cut; `history=True` adds status_since and blocked_since to story, task and issue rows, up to 100 rows), `assign_item`, `delete_item` |
 | **Comments & history** | `add_comment`, `list_comments`, `edit_comment`, `delete_comment`, `restore_comment`, `get_history` |
 | **Attachments** | `list_attachments`, `add_attachment` (base64, 10 MB), `delete_attachment` |
 | **Tags** | `list_tags`, `rename_tag`, `merge_tags` |
@@ -125,6 +125,8 @@ Client configuration without Docker:
 | `MCP_PORT` | Port for the HTTP transports | `8000` |
 
 Values can also come from a `.env` file in the project root.
+
+**Due dates.** `create_story`, `create_task`, `create_issue` and their `update_*` tools take `due_date` (`YYYY-MM-DD`); on an update, `due_date=""` clears it. `get_story`, `get_task` and `get_issue` always return `due_date` (null when unset); list rows carry it only when set. `list_items(due_before="YYYY-MM-DD")` keeps the stories, tasks or issues due strictly before that day (add `closed=False` for the open ones). Taiga epics have no due date.
 
 **Closing receipts.** Moving a user story to a closed status (`Done`, `Cancelled`, …), or a task to a closed status or `Ready for test`, is refused unless a comment posted since the item last left a closed status is a receipt: its first non-empty line starts with `Outcome:`, and it has the other field lines (story: `AC:`, `Scope:`, `Artifacts:`, `Next:`; task: `Decision:`, `Artifact:`, `Next:`). The refusal writes nothing and carries the template. `receipt_override="<reason>"` on `update_story`, `set_story_status`, `update_task` and `set_task_status` closes without a receipt and posts `Closing without receipt: <reason>` with the status, in one write. A task cannot be created in such a status (`create_task`, `break_down_story`).
 

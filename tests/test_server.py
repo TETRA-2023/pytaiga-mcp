@@ -4176,7 +4176,8 @@ class TestListItems:
             ("task", {"sprint": "S1"}),
             ("task", {"epic": 4}),
             ("story", {"story": 3}),
-            ("story", {"closed": False}),
+            ("epic", {"closed": False}),
+            ("epic", {"due_before": "2027-01-21"}),
             ("story", {"priority": "High"}),
             ("task", {"issue_type": "Bug"}),
             ("issue", {"sprint": "S1"}),
@@ -6560,3 +6561,128 @@ class TestListItemsIssues:
         )
         with pytest.raises(ValueError, match=r"2 issue rows .*By status: New 2.*issue_type"):
             wf.list_items("p", entity_type="issue", session_id=session)
+
+
+@pytest.mark.parametrize(
+    "tool, segment",
+    [("update_story", "userstories"), ("update_task", "tasks"), ("update_issue", "issues")],
+)
+class TestUpdateDueDate:
+    def _route(self, mock_client, segment, due_date):
+        mock_client.api.get.return_value = {"id": 1, "slug": "p", "name": "P"}
+        mock_client.list_resources.return_value = []
+        route(
+            mock_client,
+            get={f"/{segment}/by_ref": {"id": 300, "ref": 9, "version": 4}},
+            patch={f"/{segment}/300": {"ref": 9, "version": 5, "due_date": due_date}},
+        )
+
+    def test_date_alone_is_a_valid_update(self, session, mock_client, tool, segment):
+        self._route(mock_client, segment, "2027-01-21")
+        result = getattr(wf, tool)("p", 9, due_date="2027-01-21", session_id=session)
+        assert sent(mock_client, "patch", f"/{segment}/300") == [
+            {"version": 4, "due_date": "2027-01-21"}
+        ]
+        assert result["due_date"] == "2027-01-21"
+
+    def test_caller_version_is_sent(self, session, mock_client, tool, segment):
+        self._route(mock_client, segment, "2027-01-21")
+        getattr(wf, tool)("p", 9, due_date="2027-01-21", version=2, session_id=session)
+        assert sent(mock_client, "patch", f"/{segment}/300")[0]["version"] == 2
+
+    def test_empty_string_clears_and_the_result_says_so(self, session, mock_client, tool, segment):
+        self._route(mock_client, segment, None)
+        result = getattr(wf, tool)("p", 9, due_date="", session_id=session)
+        assert sent(mock_client, "patch", f"/{segment}/300") == [{"version": 4, "due_date": None}]
+        assert "due_date" in result and result["due_date"] is None
+
+    @pytest.mark.parametrize("bad", ["21/01/2027", "20270121", "2027-W03-4", "2027-02-30", " "])
+    def test_bad_date_refused_before_any_call(self, session, mock_client, tool, segment, bad):
+        self._route(mock_client, segment, None)
+        with pytest.raises(ValueError, match="due_date must be a date as YYYY-MM-DD"):
+            getattr(wf, tool)("p", 9, due_date=bad, session_id=session)
+        mock_client.api.get.assert_not_called()
+        mock_client.api.patch.assert_not_called()
+
+
+class TestDueDateCreateAndRead:
+    @pytest.mark.parametrize("due_date, expected", [("2027-01-21", "2027-01-21"), ("", None)])
+    @pytest.mark.parametrize(
+        "tool, args, path",
+        [
+            ("create_story", ("p", "S"), "/userstories"),
+            ("create_task", ("p", 5, "S"), "/tasks"),
+            ("create_issue", ("p", "S"), "/issues"),
+        ],
+    )
+    def test_create(self, session, mock_client, tool, args, path, due_date, expected):
+        mock_client.api.get.return_value = {"id": 1, "slug": "p", "name": "P"}
+        mock_client.list_resources.return_value = []
+        route(
+            mock_client,
+            get={"/userstories/by_ref": {"id": 50, "milestone": None}},
+            post={path: {"id": 2, "ref": 3, "subject": "S"}},
+        )
+        getattr(wf, tool)(*args, due_date=due_date, session_id=session)
+        assert sent(mock_client, "post", path)[0].get("due_date") == expected
+
+    def test_break_down_bad_date_creates_no_task(self, session, mock_client):
+        mock_client.api.get.return_value = {"id": 1, "slug": "p", "name": "P"}
+        route(mock_client, get={"/userstories/by_ref": {"id": 50, "milestone": None}})
+        with pytest.raises(ValueError, match="due_date must be"):
+            wf.break_down_story(
+                "p",
+                5,
+                [{"subject": "a", "due_date": "2027-01-21"}, {"subject": "b", "due_date": "soon"}],
+                session_id=session,
+            )
+        mock_client.api.post.assert_not_called()
+
+    @pytest.mark.parametrize("due_date", ["2027-01-21", None])
+    @pytest.mark.parametrize(
+        "tool, segment",
+        [("get_story", "userstories"), ("get_task", "tasks"), ("get_issue", "issues")],
+    )
+    def test_get_always_states_it(self, session, mock_client, tool, segment, due_date):
+        mock_client.api.get.return_value = {"id": 1, "slug": "p", "name": "P"}
+        mock_client.list_resources.return_value = []
+        route(mock_client, get={f"/{segment}/by_ref": {"id": 3, "ref": 9, "due_date": due_date}})
+        result = getattr(wf, tool)("p", 9, session_id=session)
+        assert "due_date" in result and result["due_date"] == due_date
+
+    @pytest.mark.parametrize(
+        "entity_type, resource",
+        [("story", "user_stories"), ("task", "tasks"), ("issue", "issues")],
+    )
+    def test_list_rows_carry_it_only_when_set(self, session, mock_client, entity_type, resource):
+        mock_client.api.get.return_value = {"id": 1, "slug": "p", "name": "P"}
+        items = [{"id": 1, "ref": 1, "due_date": "2027-01-21"}, {"id": 2, "ref": 2}]
+        items[1]["due_date"] = None
+        mock_client.list_resources.side_effect = lambda r, **kw: items if r == resource else []
+        rows = wf.list_items("p", entity_type=entity_type, session_id=session)
+        assert rows[0]["due_date"] == "2027-01-21"
+        assert "due_date" not in rows[1]
+
+    @pytest.mark.parametrize(
+        "entity_type, resource",
+        [("story", "user_stories"), ("task", "tasks"), ("issue", "issues")],
+    )
+    def test_due_before_is_strict_and_drops_undated(
+        self, session, mock_client, entity_type, resource
+    ):
+        mock_client.api.get.return_value = {"id": 1, "slug": "p", "name": "P"}
+        days = {1: "2027-01-20", 2: "2027-01-21", 3: None}
+        items = [{"id": r, "ref": r, "due_date": d} for r, d in days.items()]
+        mock_client.list_resources.side_effect = lambda r, **kw: items if r == resource else []
+        rows = wf.list_items(
+            "p", entity_type=entity_type, closed=False, due_before="2027-01-21", session_id=session
+        )
+        assert [r["ref"] for r in rows] == [1]
+        call = [c for c in mock_client.list_resources.call_args_list if c.args[0] == resource][0]
+        # Taiga would ignore an unknown due-date param silently: none is sent.
+        assert call.kwargs == {"project_id": 1, "status__is_closed": False}
+
+    def test_bad_due_before_refused_before_any_call(self, session, mock_client):
+        with pytest.raises(ValueError, match="due_before must be a date as YYYY-MM-DD"):
+            wf.list_items("p", due_before="next week", session_id=session)
+        mock_client.api.get.assert_not_called()

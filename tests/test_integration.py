@@ -919,3 +919,60 @@ class TestSandboxWrites:
         finally:
             if epic:
                 _delete(session_id, "epics", epic["id"])
+
+    def test_due_date_on_real_taiga(self, session_id):
+        """Set at creation, read back, changed, refused on a stale version, cleared,
+        on a story, a task and an issue."""
+        tag = uuid.uuid4().hex[:6]
+        subject = f"[TEST - CAN DELETE] due date {tag}"
+        common = {"due_date": "2027-01-21", "session_id": session_id}
+        created = []
+        try:
+            story = wf.create_story(TEST_PROJECT, subject, **common)
+            created.append(("userstories", story["id"]))
+            task = wf.create_task(TEST_PROJECT, story["ref"], subject, **common)
+            issue = wf.create_issue(TEST_PROJECT, subject, **common)
+            created.append(("issues", issue["id"]))
+            for kind, item, get, update in (
+                ("story", story, wf.get_story, wf.update_story),
+                ("task", task, wf.get_task, wf.update_task),
+                ("issue", issue, wf.get_issue, wf.update_issue),
+            ):
+                ref = item["ref"]
+                before = get(TEST_PROJECT, ref, session_id=session_id)
+                assert before["due_date"] == "2027-01-21", kind
+                rows = wf.list_items(TEST_PROJECT, entity_type=kind, session_id=session_id)
+                assert [r["due_date"] for r in rows if r["ref"] == ref] == ["2027-01-21"], kind
+
+                def due(day, closed):
+                    found = wf.list_items(
+                        TEST_PROJECT,
+                        entity_type=kind,
+                        closed=closed,
+                        due_before=day,
+                        session_id=session_id,
+                    )
+                    return ref in [r["ref"] for r in found]
+
+                assert due("2027-01-22", False), kind
+                assert not due("2027-01-21", False), kind  # strictly before
+                assert not due("2027-01-22", True), kind
+
+                result = update(TEST_PROJECT, ref, due_date="2027-05-07", session_id=session_id)
+                assert result["due_date"] == "2027-05-07", kind
+                with pytest.raises(ValueError, match="Version conflict"):
+                    update(
+                        TEST_PROJECT,
+                        ref,
+                        due_date="2027-07-14",
+                        version=before["version"],
+                        session_id=session_id,
+                    )
+                assert (
+                    update(TEST_PROJECT, ref, due_date="", session_id=session_id)["due_date"]
+                    is None
+                ), kind
+                assert get(TEST_PROJECT, ref, session_id=session_id)["due_date"] is None, kind
+        finally:
+            for resource, item_id in created:  # the story takes its task with it
+                _delete(session_id, resource, item_id)
