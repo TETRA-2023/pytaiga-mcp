@@ -57,12 +57,23 @@ def assign_item(
 # test_list_issues_filters_on_real_taiga). Taiga IGNORES `is_blocked`, so
 # `blocked` is applied here, after the read; a list of statuses goes as the
 # comma-separated IDs Taiga's status filter takes; modified_before is
-# `modified_date__lt`. Issue filters checked against taiga-back's IssuesViewSet
+# `modified_date__lt`. Taiga has no due-date filter: `due_before` is applied here
+# too. Issue filters checked against taiga-back's IssuesViewSet
 # (StatusesFilter, AssignedToFilter, TagsFilter, IssueTypesFilter,
 # PrioritiesFilter, SeveritiesFilter, ModifiedDateFilter, status__is_closed).
 _LIST_FILTERS = {
-    "story": {"status", "sprint", "epic", "tags", "assignee", "blocked", "modified_before"},
-    "task": {"status", "assignee", "story", "closed", "blocked", "modified_before"},
+    "story": {
+        "status",
+        "sprint",
+        "epic",
+        "tags",
+        "assignee",
+        "closed",
+        "blocked",
+        "modified_before",
+        "due_before",
+    },
+    "task": {"status", "assignee", "story", "closed", "blocked", "modified_before", "due_before"},
     "issue": {
         "status",
         "assignee",
@@ -70,6 +81,7 @@ _LIST_FILTERS = {
         "closed",
         "blocked",
         "modified_before",
+        "due_before",
         "issue_type",
         "priority",
         "severity",
@@ -117,17 +129,24 @@ def _guard_size(rows: List[Dict[str, Any]], entity_type: str) -> List[Dict[str, 
         "filters. entity_type: 'story' (default; ALL stories, sprint-assigned ones included — "
         "browse_backlog returns only those in no sprint), 'task', 'issue', 'epic', or 'sprint'. "
         "Filters by type — story: status, sprint (name or ID), epic (ref), "
-        "tags (comma-separated), assignee (email/full name), blocked, modified_before; "
+        "tags (comma-separated), assignee (email/full name), closed (true/false), blocked, "
+        "modified_before, due_before; "
         "task: status, assignee, story (parent story ref), closed (true/false), blocked, "
-        "modified_before; issue: status, assignee, tags, closed, blocked, modified_before, "
+        "modified_before, due_before; issue: status, assignee, tags, closed, blocked, "
+        "modified_before, due_before, "
         "issue_type, priority, severity; epic: status, assignee, blocked; sprint: status "
         "'open' or 'closed'. status, issue_type, priority and severity take a name or a "
         "list of names (any of them matches). "
         "blocked=true keeps only blocked items, false only unblocked ones. "
         "modified_before (ISO date or datetime; a date or a time without offset is UTC) "
         "keeps items last modified before that moment, e.g. 'In progress' untouched for a "
-        "week. A filter that does not apply to the type is an error. Story, task, issue and "
-        "epic rows carry modified_date, and blocked_note when blocked. Issue rows carry "
+        "week. due_before (YYYY-MM-DD) keeps items with a due date strictly before that day; "
+        "items without one are left out (due_before='9999-12-31': every item with a due date). "
+        "closed goes by the item's status; a story row's is_closed is Taiga's own flag, also "
+        "true when all its tasks are closed. Open stories due before a day: closed=false, "
+        "due_before=<day>. A filter that does not apply to the type is an error. Story, task, issue and "
+        "epic rows carry modified_date, and blocked_note when blocked; story, task and issue "
+        "rows carry due_date when one is set. Issue rows carry "
         "type, priority and severity names (issues sit in no epic). Story rows carry epics "
         "[{ref, subject, domain}] (plus project for an epic of another project); task rows "
         "carry their parent story's epics the same way ([] when the task has no story). "
@@ -153,6 +172,7 @@ def list_items(
     closed: Optional[bool] = None,
     blocked: Optional[bool] = None,
     modified_before: Optional[str] = None,
+    due_before: Optional[str] = None,
     issue_type: Optional[Union[str, List[str]]] = None,
     priority: Optional[Union[str, List[str]]] = None,
     severity: Optional[Union[str, List[str]]] = None,
@@ -177,6 +197,7 @@ def list_items(
             ("closed", closed),
             ("blocked", blocked),
             ("modified_before", modified_before),
+            ("due_before", due_before),
             ("issue_type", issue_type),
             ("priority", priority),
             ("severity", severity),
@@ -194,6 +215,8 @@ def list_items(
         if modified_before is not None
         else None
     )
+    if due_before is not None:
+        resolve._check_day(due_before, "due_before")
     actual_session_id = core._get_session_id(session_id)
     client = core._get_authenticated_client(actual_session_id)
 
@@ -220,11 +243,13 @@ def list_items(
             row.update(dates[item["id"]])
         return _guard_size(rows, entity_type)
 
-    def unblocked_out(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        # The blocked filter, applied to raw items BEFORE their epics are read.
-        if blocked is None:
-            return items
-        return [i for i in items if bool(i.get("is_blocked")) == blocked]
+    def matching(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        # The filters Taiga lacks, applied to raw items BEFORE their epics are read.
+        if blocked is not None:
+            items = [i for i in items if bool(i.get("is_blocked")) == blocked]
+        if due_before is not None:  # ISO days compare as text
+            items = [i for i in items if i.get("due_date") and i["due_date"] < due_before]
+        return items
 
     def do_list():
         proj = resolve._resolve_project(client, project)
@@ -275,9 +300,7 @@ def list_items(
                     )
             if before is not None:
                 filters["modified_date__lt"] = before.isoformat()
-            issues = unblocked_out(
-                client.list_resources("issues", project_id=project_id, **filters)
-            )
+            issues = matching(client.list_resources("issues", project_id=project_id, **filters))
             rows = [
                 {
                     **resolve._issue_summary(i, client, project_id, actual_session_id),
@@ -315,13 +338,15 @@ def list_items(
                 epic=epic,
                 tags=tags,
             )
+            if closed is not None:
+                filters["status__is_closed"] = closed
             if sprint is not None:
                 filters["milestone"] = resolve._resolve_sprint(client, project_id, sprint)["id"]
         if before is not None:
             filters["modified_date__lt"] = before.isoformat()
 
         if entity_type == "task":
-            tasks = unblocked_out(client.list_resources("tasks", project_id=project_id, **filters))
+            tasks = matching(client.list_resources("tasks", project_id=project_id, **filters))
             parents = resolve._parent_stories(client, project_id, tasks, parents)
             domains = resolve._epic_domains(client, project_id, list(parents.values()))
             rows = []
@@ -331,9 +356,7 @@ def list_items(
                 row["epics"] = resolve._epic_links(parent, domains) if parent else []
                 rows.append(row)
             return dated("tasks", tasks, keep(rows))
-        stories = unblocked_out(
-            client.list_resources("user_stories", project_id=project_id, **filters)
-        )
+        stories = matching(client.list_resources("user_stories", project_id=project_id, **filters))
         domains = resolve._epic_domains(client, project_id, stories)
         return dated(
             "userstories", stories, keep([resolve._story_summary(s, domains) for s in stories])

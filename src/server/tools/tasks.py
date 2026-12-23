@@ -25,7 +25,7 @@ _TASK_OVERRIDE_KEYS = {
     "get_task",
     description=(
         "Read a single task by its ref number. Returns resolved human fields "
-        "(status name, is_closed, assignee, parent story_ref) plus the full description "
+        "(status name, is_closed, assignee, parent story_ref, due_date) plus the full description "
         "— no mutation. "
         "project accepts slug or ID."
     ),
@@ -47,6 +47,7 @@ def get_task(
         result = resolve._task_summary(task)
         result["description"] = task.get("description")
         result["version"] = task.get("version")
+        result["due_date"] = task.get("due_date")
         return result
 
     return core._execute_taiga_operation("get_task", do_get, f"task #{ref} in {project}")
@@ -64,6 +65,7 @@ def get_task(
         "By default the task inherits the parent story's sprint; pass sprint=<name|id> to "
         "place the task in a different sprint, or sprint=0 to keep it out of any sprint. "
         "All name fields are resolved (assignee email/full name, status name, sprint name). "
+        "due_date is YYYY-MM-DD. "
         "project accepts slug or ID."
     ),
 )
@@ -80,6 +82,7 @@ def create_task(
     blocked: Optional[bool] = None,
     session_id: Optional[str] = None,
 ) -> Dict[str, Any]:
+    due_fields = resolve._due_date_payload(due_date or None)
     actual_session_id = core._get_session_id(session_id)
     client = core._get_authenticated_client(actual_session_id)
 
@@ -113,8 +116,7 @@ def create_task(
             data["description"] = description
         if tags:
             data["tags"] = tags
-        if due_date:
-            data["due_date"] = due_date
+        data.update(due_fields)
         if blocked is not None:
             data["is_blocked"] = blocked
         if status:
@@ -151,6 +153,7 @@ def create_task(
         "different user story. sprint accepts a name or ID; tasks can have a milestone "
         "independent of their parent story. "
         + resolve._BLOCKED_HELP
+        + resolve._DUE_DATE_HELP
         + resolve._RECEIPT_HELP
         + resolve._DESCRIPTION_EDITS_HELP
         + "project accepts slug or ID."
@@ -171,6 +174,7 @@ def update_task(
     story_ref: Optional[int] = None,
     blocked: Optional[bool] = None,
     blocked_note: Optional[str] = None,
+    due_date: Optional[str] = None,
     tags: Optional[List[str]] = None,
     receipt_override: Optional[str] = None,
     session_id: Optional[str] = None,
@@ -179,6 +183,7 @@ def update_task(
         description, description_edits, description_append, description_prepend
     )
     blocked_fields = resolve._blocked_payload(blocked, blocked_note)
+    due_fields = resolve._due_date_payload(due_date)
     actual_session_id = core._get_session_id(session_id)
     client = core._get_authenticated_client(actual_session_id)
 
@@ -228,6 +233,7 @@ def update_task(
                 raise ValueError(f"User story #{story_ref} not found in project '{proj['slug']}'.")
             payload["user_story"] = new_story["id"]
         payload.update(blocked_fields)
+        payload.update(due_fields)
         if tags is not None:
             payload["tags"] = tags
 
@@ -238,6 +244,8 @@ def update_task(
 
         result = resolve._patch_versioned(client, f"/tasks/{current['id']}", payload)
         summary = resolve._blocked_result(resolve._task_summary(result), result)
+        if due_fields:  # stated even when cleared
+            summary["due_date"] = result.get("due_date")
         if description_change is not None:
             summary["description_change"] = {**description_change, "version": result.get("version")}
         if override_comment:
@@ -253,7 +261,7 @@ def update_task(
         "Decompose a user story into multiple tasks in one call. tasks accepts a list of "
         "subject strings (e.g. ['design', 'API', 'tests']) or a list of dicts "
         "({'subject': str, 'assignee': str?, 'status': str?, 'description': str?, "
-        "'due_date': str?, 'tags': [str]?, 'blocked': bool?}) for per-task overrides. "
+        "'due_date': 'YYYY-MM-DD'?, 'tags': [str]?, 'blocked': bool?}) for per-task overrides. "
         "Tasks inherit the parent story's sprint. Performance: when the story is in a "
         "sprint AND no per-task overrides are provided, the bulk endpoint creates all "
         "tasks in one API call; otherwise (story in backlog OR overrides present) tasks "
@@ -298,6 +306,9 @@ def break_down_story(
                     "Each entry in tasks must be a non-empty string or a dict with a 'subject' key."
                 )
 
+        # Before creating any task: a bad date in one entry creates none of them.
+        due_fields = [resolve._due_date_payload(e.get("due_date") or None) for e in normalized]
+
         # Before creating any task: a status that needs a closing receipt is refused
         # for every entry, so a refusal never leaves the first tasks created.
         for entry in normalized:
@@ -340,14 +351,12 @@ def break_down_story(
             # Loop path: story in backlog (no milestone) OR per-task overrides present.
             # Tasks inherit the parent story's milestone when available.
             created = []
-            for entry in normalized:
-                data: Dict[str, Any] = {"user_story": story["id"]}
+            for entry, due in zip(normalized, due_fields):
+                data: Dict[str, Any] = {"user_story": story["id"], **due}
                 if milestone_id is not None:
                     data["milestone"] = milestone_id
                 if "description" in entry:
                     data["description"] = entry["description"]
-                if "due_date" in entry:
-                    data["due_date"] = entry["due_date"]
                 if "tags" in entry:
                     data["tags"] = entry["tags"]
                 if "blocked" in entry:
